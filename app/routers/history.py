@@ -9,6 +9,7 @@ from app.schemas.schemas import (
     EquipmentHistoryCreate, EquipmentHistoryOut, EquipmentHistoryWithDetail,
     EquipmentResumeOut, MaintenanceRecordOut
 )
+from app.services.asset_service import scrap_equipment
 
 router = APIRouter(prefix="/api/history", tags=["设备履历管理"])
 
@@ -119,39 +120,24 @@ def get_equipment_resume(equipment_id: int, db: Session = Depends(get_db)):
 
 
 @router.post("/equipment/{equipment_id}/scrap", summary="设备报废（自动记录履历）")
-def scrap_equipment(
+def scrap_equipment_endpoint(
     equipment_id: int,
     event_date: str = Query(..., description="报废日期 YYYY-MM-DD"),
     operator: str | None = Query(None, max_length=50),
     remark: str | None = None,
     db: Session = Depends(get_db),
 ):
-    eq = db.query(Equipment).filter(Equipment.id == equipment_id).first()
-    if not eq:
-        raise HTTPException(status_code=404, detail="设备不存在")
-    if eq.status == EquipmentStatus.scrapped:
-        raise HTTPException(status_code=400, detail="设备已报废")
-
     try:
         event_date_obj = datetime.strptime(event_date, "%Y-%m-%d").date()
     except ValueError:
         raise HTTPException(status_code=400, detail="日期格式错误，应为 YYYY-MM-DD")
 
-    eq.status = EquipmentStatus.scrapped
-    eq.status_changed_at = datetime.now()
+    result = scrap_equipment(db, equipment_id, event_date_obj, operator, remark)
+    if not result.success:
+        raise HTTPException(status_code=400, detail=result.message)
 
-    history = EquipmentHistory(
-        equipment_id=equipment_id,
-        event_type=HistoryEventType.scrapped,
-        event_date=event_date_obj,
-        point_id=eq.point_id,
-        operator=operator,
-        remark=remark
-    )
-    db.add(history)
-    db.commit()
-    db.refresh(history)
-    return {"detail": "设备已报废", "history_id": history.id}
+    hid = result.history_records[0].id if result.history_records else None
+    return {"detail": result.message, "history_id": hid}
 
 
 @router.delete("/{history_id}", summary="删除履历记录")

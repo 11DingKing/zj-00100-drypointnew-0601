@@ -1,31 +1,22 @@
 from typing import List
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
-from sqlalchemy import func
 from app.database import get_db
 from app.models.models import (
-    TownshipHarvestForecast, DryingPoint, Equipment, EquipmentStatus
+    TownshipHarvestForecast,
 )
 from app.schemas.schemas import (
     TownshipHarvestForecastCreate, TownshipHarvestForecastUpdate,
     TownshipHarvestForecastOut, DispatchSuggestionOut, DispatchSuggestionItem
 )
+from app.services.capacity_service import summarize_township_capacity, CapacityScope
 
 router = APIRouter(prefix="/api/dispatch", tags=["麦收季调度"])
 
 
 def _get_township_capacity(township: str, db: Session) -> float:
-    capacity = (
-        db.query(func.coalesce(func.sum(Equipment.daily_capacity_ton), 0))
-        .join(DryingPoint, Equipment.point_id == DryingPoint.id)
-        .filter(
-            DryingPoint.township == township,
-            Equipment.status != EquipmentStatus.scrapped,
-            DryingPoint.idle_flag == False
-        )
-        .scalar()
-    )
-    return round(capacity, 2)
+    cap = summarize_township_capacity(db, township, CapacityScope.DISPATCH)
+    return cap.rated_daily_capacity_ton
 
 
 def _build_forecast_out(f: TownshipHarvestForecast, db: Session) -> TownshipHarvestForecastOut:
@@ -73,6 +64,7 @@ def list_forecast(
     township: str | None = Query(None),
     db: Session = Depends(get_db),
 ):
+    from sqlalchemy import func
     q = db.query(TownshipHarvestForecast)
     if harvest_year:
         q = q.filter(TownshipHarvestForecast.harvest_year == harvest_year)

@@ -5,6 +5,7 @@ from sqlalchemy.orm import Session
 from app.database import get_db
 from app.models.models import Equipment, EquipmentStatus, DryingPoint
 from app.schemas.schemas import EquipmentCreate, EquipmentUpdate, EquipmentOut
+from app.services.asset_service import change_equipment_status
 
 router = APIRouter(prefix="/api/equipments", tags=["烘干设备管理"])
 
@@ -55,7 +56,12 @@ def update_equipment(eq_id: int, data: EquipmentUpdate, db: Session = Depends(ge
         raise HTTPException(status_code=404, detail="设备不存在")
     update_data = data.model_dump(exclude_unset=True)
     if "status" in update_data and update_data["status"] != eq.status:
-        eq.status_changed_at = datetime.now()
+        result = change_equipment_status(
+            db, eq_id, update_data["status"]
+        )
+        if not result.success:
+            raise HTTPException(status_code=400, detail=result.message)
+        del update_data["status"]
     for k, v in update_data.items():
         setattr(eq, k, v)
     db.commit()

@@ -1,9 +1,16 @@
+from datetime import date
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 from sqlalchemy import func
 from app.database import get_db
 from app.models.models import DryingPoint, Equipment, EquipmentStatus, EntityType, DailyReport, MaintenanceRecord, EquipmentHistory, HistoryEventType
-from datetime import date, datetime
+from app.services.capacity_service import (
+    summarize_city_capacity,
+    summarize_township_capacity,
+    list_township_capacities,
+    summarize_city_utilization,
+    CapacityScope,
+)
 
 router = APIRouter(prefix="/api/statistics", tags=["统计"])
 
@@ -11,15 +18,7 @@ router = APIRouter(prefix="/api/statistics", tags=["统计"])
 @router.get("/overview", summary="全市统计总览")
 def overview(db: Session = Depends(get_db)):
     total_points = db.query(func.count(DryingPoint.id)).scalar()
-    total_equipments = db.query(func.count(Equipment.id)).scalar()
-    total_rated_capacity = (
-        db.query(func.coalesce(func.sum(Equipment.daily_capacity_ton), 0))
-        .filter(Equipment.status != EquipmentStatus.scrapped)
-        .scalar()
-    )
-
-    normal_count = db.query(func.count(Equipment.id)).filter(Equipment.status == EquipmentStatus.normal).scalar()
-    integrity_rate = round(normal_count / total_equipments * 100, 2) if total_equipments > 0 else 0
+    city_cap = summarize_city_capacity(db, CapacityScope.REGISTERED)
 
     entity_dist = (
         db.query(DryingPoint.entity_type, func.count(DryingPoint.id))
@@ -52,43 +51,25 @@ def overview(db: Session = Depends(get_db)):
         daily_actual = 0
         days_count = 0
 
-    utilization_rate = round(daily_actual / (total_rated_capacity * days_count) * 100, 2) if total_rated_capacity > 0 and days_count > 0 else 0
+    utilization_rate = (
+        round(daily_actual / (city_cap.rated_daily_capacity_ton * days_count) * 100, 2)
+        if city_cap.rated_daily_capacity_ton > 0 and days_count > 0
+        else 0
+    )
 
     return {
         "total_points": total_points,
-        "total_equipments": total_equipments,
-        "total_rated_daily_capacity_ton": round(total_rated_capacity, 2),
+        "total_equipments": city_cap.equipment_count,
+        "total_rated_daily_capacity_ton": city_cap.rated_daily_capacity_ton,
         "utilization_rate_percent": utilization_rate,
         "entity_distribution": entity_distribution,
-        "equipment_integrity_rate_percent": integrity_rate,
+        "equipment_integrity_rate_percent": city_cap.integrity_rate_percent,
     }
 
 
 @router.get("/by-township", summary="按乡镇统计烘干能力")
 def by_township(db: Session = Depends(get_db)):
-    rows = (
-        db.query(
-            DryingPoint.township,
-            func.count(func.distinct(DryingPoint.id)),
-            func.coalesce(func.sum(Equipment.daily_capacity_ton), 0),
-            func.count(func.distinct(Equipment.id)),
-        )
-        .outerjoin(Equipment, DryingPoint.id == Equipment.point_id)
-        .filter(
-            (Equipment.status != EquipmentStatus.scrapped) | (Equipment.id.is_(None))
-        )
-        .group_by(DryingPoint.township)
-        .all()
-    )
-    result = []
-    for township, pts, cap, eqs in rows:
-        result.append({
-            "township": township,
-            "point_count": pts,
-            "equipment_count": eqs,
-            "rated_daily_capacity_ton": round(cap, 2),
-        })
-    return result
+    return list_township_capacities(db, CapacityScope.REGISTERED)
 
 
 @router.get("/by-entity-type", summary="按运营主体统计")

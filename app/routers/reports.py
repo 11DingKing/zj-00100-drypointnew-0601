@@ -2,10 +2,13 @@ from datetime import date
 from typing import List
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
-from sqlalchemy import func
 from app.database import get_db
-from app.models.models import DailyReport, Equipment, DryingPoint, EquipmentStatus
+from app.models.models import DailyReport, DryingPoint
 from app.schemas.schemas import DailyReportCreate, DailyReportOut
+from app.services.report_rules import judge_report_anomaly
+from app.services.capacity_service import (
+    summarize_township_utilization,
+)
 
 router = APIRouter(prefix="/api/reports", tags=["每日上报"])
 
@@ -16,22 +19,7 @@ def create_report(data: DailyReportCreate, db: Session = Depends(get_db)):
     if not point:
         raise HTTPException(status_code=400, detail="烘干点不存在")
 
-    total_capacity = (
-        db.query(func.coalesce(func.sum(Equipment.daily_capacity_ton), 0))
-        .filter(
-            Equipment.point_id == data.point_id,
-            Equipment.status == EquipmentStatus.normal,
-        )
-        .scalar()
-    )
-
-    is_anomaly = False
-    anomaly_note = None
-    if total_capacity > 0 and data.actual_drying_ton > total_capacity:
-        is_anomaly = True
-        anomaly_note = (
-            f"上报量 {data.actual_drying_ton} 吨超过该点设备额定日烘干能力 {total_capacity} 吨，需核实"
-        )
+    judgement = judge_report_anomaly(db, data.point_id, data.actual_drying_ton)
 
     existing = (
         db.query(DailyReport)
@@ -45,8 +33,8 @@ def create_report(data: DailyReportCreate, db: Session = Depends(get_db)):
     if existing:
         existing.actual_drying_ton = data.actual_drying_ton
         existing.operating_hours = data.operating_hours
-        existing.is_anomaly = is_anomaly
-        existing.anomaly_note = anomaly_note
+        existing.is_anomaly = judgement.is_anomaly
+        existing.anomaly_note = judgement.note
         db.commit()
         db.refresh(existing)
         return existing
@@ -56,8 +44,8 @@ def create_report(data: DailyReportCreate, db: Session = Depends(get_db)):
         report_date=data.report_date,
         actual_drying_ton=data.actual_drying_ton,
         operating_hours=data.operating_hours,
-        is_anomaly=is_anomaly,
-        anomaly_note=anomaly_note,
+        is_anomaly=judgement.is_anomaly,
+        anomaly_note=judgement.note,
     )
     db.add(report)
     db.commit()
@@ -110,63 +98,12 @@ def cumulative(
     end_date: date | None = Query(None),
     db: Session = Depends(get_db),
 ):
-    q = db.query(DailyReport)
-    if start_date:
-        q = q.filter(DailyReport.report_date >= start_date)
-    if end_date:
-        q = q.filter(DailyReport.report_date <= end_date)
-
-    if township:
-        point_ids = [
-            r[0]
-            for r in db.query(DryingPoint.id)
-            .filter(DryingPoint.township == township)
-            .all()
-        ]
-        q = q.filter(DailyReport.point_id.in_(point_ids))
-
-    reports = q.all()
-    if not reports:
-        return {"total_actual_ton": 0, "total_operating_hours": 0, "days": 0, "daily_avg_ton": 0}
-
-    deduped = {}
-    for r in reports:
-        key = (r.point_id, r.report_date)
-        if key not in deduped:
-            deduped[key] = r
-        else:
-            if r.created_at > deduped[key].created_at:
-                deduped[key] = r
-
-    unique_reports = list(deduped.values())
-    total_actual = sum(r.actual_drying_ton for r in unique_reports)
-    total_hours = sum(r.operating_hours for r in unique_reports)
-    days = len(set(r.report_date for r in unique_reports))
-
-    if township:
-        rated = (
-            db.query(func.coalesce(func.sum(Equipment.daily_capacity_ton), 0))
-            .join(DryingPoint)
-            .filter(
-                DryingPoint.township == township,
-                Equipment.status == EquipmentStatus.normal,
-            )
-            .scalar()
-        )
-    else:
-        rated = (
-            db.query(func.coalesce(func.sum(Equipment.daily_capacity_ton), 0))
-            .filter(Equipment.status == EquipmentStatus.normal)
-            .scalar()
-        )
-
-    utilization = round(total_actual / (rated * days) * 100, 2) if rated > 0 and days > 0 else 0
-
+    util = summarize_township_utilization(db, township, start_date, end_date)
     return {
-        "total_actual_ton": round(total_actual, 2),
-        "total_operating_hours": round(total_hours, 2),
-        "days": days,
-        "daily_avg_ton": round(total_actual / days, 2) if days > 0 else 0,
-        "rated_daily_capacity_ton": round(rated, 2),
-        "utilization_rate_percent": utilization,
+        "total_actual_ton": util.total_actual_ton,
+        "total_operating_hours": util.total_operating_hours,
+        "days": util.days,
+        "daily_avg_ton": util.daily_avg_ton,
+        "rated_daily_capacity_ton": util.rated_daily_capacity_ton,
+        "utilization_rate_percent": util.utilization_rate_percent,
     }

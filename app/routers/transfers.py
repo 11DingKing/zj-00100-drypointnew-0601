@@ -5,11 +5,12 @@ from sqlalchemy.orm import Session
 from app.database import get_db
 from app.models.models import (
     EquipmentTransfer, Equipment, DryingPoint,
-    EquipmentHistory, HistoryEventType, TransferStatus, EquipmentStatus
+    TransferStatus, EquipmentStatus
 )
 from app.schemas.schemas import (
     EquipmentTransferCreate, EquipmentTransferApprove, EquipmentTransferOut
 )
+from app.services.asset_service import execute_transfer, cancel_transfer
 
 router = APIRouter(prefix="/api/transfers", tags=["设备调拨管理"])
 
@@ -106,50 +107,13 @@ def approve_transfer(
     if t.status != TransferStatus.pending:
         raise HTTPException(status_code=400, detail="该调拨已处理，无法重复审批")
 
-    eq = db.query(Equipment).filter(Equipment.id == t.equipment_id).first()
-    if not eq:
-        raise HTTPException(status_code=400, detail="设备不存在")
-    if eq.point_id != t.from_point_id:
-        raise HTTPException(status_code=400, detail="设备当前位置与调出点不符，调拨可能已执行")
-
     if data.status == TransferStatus.completed:
-        old_point_id = eq.point_id
-        new_point_id = t.to_point_id
-        eq.point_id = new_point_id
-        eq.status_changed_at = datetime.now()
-
-        history_out = EquipmentHistory(
-            equipment_id=t.equipment_id,
-            event_type=HistoryEventType.transfer_out,
-            event_date=t.transfer_date,
-            point_id=old_point_id,
-            operator=data.approver,
-            remark=f"调拨至烘干点ID: {new_point_id}"
-        )
-        history_in = EquipmentHistory(
-            equipment_id=t.equipment_id,
-            event_type=HistoryEventType.transfer_in,
-            event_date=t.transfer_date,
-            point_id=new_point_id,
-            operator=data.approver,
-            remark=f"从烘干点ID: {old_point_id} 调入"
-        )
-        db.add_all([history_out, history_in])
-
-        t.status = TransferStatus.completed
-        t.approver = data.approver
-        t.approved_at = datetime.now()
-        if data.remark:
-            t.remark = data.remark
-
+        result = execute_transfer(db, t, data.approver, data.remark)
+        if not result.success:
+            raise HTTPException(status_code=400, detail=result.message)
     elif data.status == TransferStatus.cancelled:
-        t.status = TransferStatus.cancelled
-        t.approver = data.approver
-        t.approved_at = datetime.now()
-        if data.remark:
-            t.remark = data.remark
+        cancel_transfer(db, t, data.approver, data.remark)
 
-    db.commit()
     db.refresh(t)
     return _build_transfer_out(t, db)
 

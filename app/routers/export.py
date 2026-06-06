@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy import func
 from app.database import get_db
 from app.models.models import DryingPoint, Equipment, EquipmentStatus, EntityType, DailyReport, EquipmentHistory, MaintenanceRecord, ServiceProvider
+from app.services.capacity_service import summarize_township_capacity, CapacityScope
 from openpyxl import Workbook
 
 router = APIRouter(prefix="/api/export", tags=["导出"])
@@ -226,6 +227,11 @@ def export_maintenance_cost(
     )
 
 
+def _get_township_capacity(township: str, db: Session) -> float:
+    cap = summarize_township_capacity(db, township, CapacityScope.DISPATCH)
+    return cap.rated_daily_capacity_ton
+
+
 @router.get("/dispatch-suggestions", summary="导出麦收季调度建议")
 def export_dispatch_suggestions(
     harvest_year: int = Query(..., description="麦收年份"),
@@ -263,8 +269,6 @@ def export_dispatch_suggestions(
 
     avg_equipment_capacity = 15.0
     avg_point_capacity = 30.0
-
-    from app.routers.dispatch import _get_township_capacity
 
     for f in forecasts:
         expected_drying = round(f.expected_yield_ton * f.need_drying_ratio, 2)
